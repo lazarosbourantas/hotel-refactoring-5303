@@ -1,6 +1,12 @@
 package gr.uoi.cse.hotel.model;
 
-import jakarta.persistence.*;
+import jakarta.persistence.Entity;
+import jakarta.persistence.GeneratedValue;
+import jakarta.persistence.GenerationType;
+import jakarta.persistence.Id;
+import jakarta.persistence.ManyToOne;
+import jakarta.persistence.Table;
+
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 
@@ -11,6 +17,7 @@ public class Payment {
 	@Id
 	@GeneratedValue(strategy = GenerationType.IDENTITY)
 	private Long id;
+
 	@ManyToOne(optional = false)
 	private Reservation reservation;
 
@@ -21,52 +28,43 @@ public class Payment {
 	private boolean refund;
 
 	public Payment() {
-
 	}
 
-	public Payment(Reservation r, BigDecimal a, String m, String ref, LocalDateTime at, boolean back) {
-		reservation = r;
-		amount = a;
-		method = m;
-		reference = ref;
-		paidAt = at;
-		refund = back;
-
+	public Payment(Reservation reservation, BigDecimal amount, String method, String reference,
+			LocalDateTime paidAt, boolean refund) {
+		this.reservation = reservation;
+		this.amount = amount;
+		this.method = method;
+		this.reference = reference;
+		this.paidAt = paidAt;
+		this.refund = refund;
 	}
 
 	public Long getId() {
 		return id;
-
 	}
 
 	public Reservation getReservation() {
 		return reservation;
-
 	}
 
 	public BigDecimal getAmount() {
 		return amount;
-
 	}
 
 	public String getMethod() {
 		return method;
-
 	}
 
 	public String getReference() {
 		return reference;
-
 	}
 
 	public LocalDateTime getPaidAt() {
 		return paidAt;
-
 	}
 
 	public boolean isRefund() {
 		return refund;
-
 	}
-
 }
