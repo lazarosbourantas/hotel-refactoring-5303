@@ -1,5 +1,19 @@
 package gr.uoi.cse.hotel.service;
 
+import gr.uoi.cse.hotel.dto.BookingRequest;
+import gr.uoi.cse.hotel.dto.CancellationRequest;
+import gr.uoi.cse.hotel.dto.CheckInRequest;
+import gr.uoi.cse.hotel.dto.CheckOutRequest;
+import gr.uoi.cse.hotel.dto.GuestRequest;
+import gr.uoi.cse.hotel.dto.PaymentRequest;
+import gr.uoi.cse.hotel.dto.PaymentTransaction;
+import gr.uoi.cse.hotel.dto.QuoteRequest;
+import gr.uoi.cse.hotel.dto.ReportRequest;
+import gr.uoi.cse.hotel.dto.ReservationRequest;
+import gr.uoi.cse.hotel.dto.ReservationSearchCriteria;
+import gr.uoi.cse.hotel.dto.RoomCleaningRequest;
+import gr.uoi.cse.hotel.dto.StayDetails;
+import gr.uoi.cse.hotel.dto.UpdateReservationRequest;
 import gr.uoi.cse.hotel.model.Guest;
 import gr.uoi.cse.hotel.model.HotelEvent;
 import gr.uoi.cse.hotel.model.Payment;
@@ -35,14 +49,15 @@ public class HotelManager {
 	private static final BigDecimal PEAK_SEASON_MULTIPLIER = new BigDecimal("1.40");
 	private static final BigDecimal SHOULDER_SEASON_MULTIPLIER = new BigDecimal("1.20");
 	private static final BigDecimal WEEKEND_MULTIPLIER = new BigDecimal("1.15");
-	private static final int BREAKFAST_DAILY_RATE = 12;
-	private static final int PARKING_DAILY_RATE = 8;
+	private static final BigDecimal BREAKFAST_DAILY_RATE = new BigDecimal("12");
+	private static final BigDecimal PARKING_DAILY_RATE = new BigDecimal("8");
 	private static final BigDecimal AIRPORT_TRANSFER_FEE = new BigDecimal("45");
 	private static final BigDecimal VIP_DISCOUNT_RATE = new BigDecimal("0.10");
 	private static final BigDecimal PROMO_DISCOUNT_RATE = new BigDecimal("0.10");
 	private static final BigDecimal LONG_STAY_DISCOUNT_RATE = new BigDecimal("0.07");
 	private static final String SUMMER_PROMO_CODE = "SUMMER10";
 	private static final long LONG_STAY_MIN_NIGHTS = 7;
+	private static final int CURRENCY_SCALE = 2;
 
 	private static final BigDecimal HALF_CANCELLATION_RATE = new BigDecimal("0.50");
 	private static final long FULL_FEE_DAYS_THRESHOLD = 1;
@@ -77,223 +92,199 @@ public class HotelManager {
 		this.events = events;
 	}
 
-	public List<Reservation> searchReservations(String query, String status, LocalDate from, LocalDate to,
-			String source, boolean unpaidOnly) {
+	public List<Reservation> searchReservations(ReservationSearchCriteria criteria) {
+		ReservationSearchCriteria effectiveCriteria = criteria != null ? criteria : new ReservationSearchCriteria();
 		return reservations.findAllByOrderByCheckInDateDesc().stream()
-				.filter(reservation -> matchesSearchQuery(reservation, query))
-				.filter(reservation -> matchesStatus(reservation, status))
-				.filter(reservation -> from == null || !reservation.getCheckOutDate().isBefore(from))
-				.filter(reservation -> to == null || !reservation.getCheckInDate().isAfter(to))
-				.filter(reservation -> matchesSource(reservation, source))
-				.filter(reservation -> !unpaidOnly || isUnpaidActive(reservation))
+				.filter(reservation -> matchesSearchCriteria(reservation, effectiveCriteria))
 				.toList();
 	}
 
-	public BigDecimal quoteReservation(Long roomId, LocalDate checkIn, LocalDate checkOut, int adults, int children,
-			boolean breakfast, boolean parking, boolean transfer, String promoCode, boolean vip) {
-		validateQuoteInputs(roomId, checkIn, checkOut);
-		Room room = getRoom(roomId);
-		int totalGuests = adults + children;
-		if (adults < 1 || totalGuests > room.getCapacity()) {
+	public BigDecimal quoteReservation(QuoteRequest request) {
+		validateQuoteInputs(request);
+		Room room = getRoom(request.getRoomId());
+		StayDetails stay = request.toStayDetails();
+		if (stay.adults() < 1 || stay.totalGuests() > room.getCapacity()) {
 			throw new IllegalArgumentException("Guest count exceeds room capacity");
 		}
-
-		long nights = calculateNights(checkIn, checkOut);
-		BigDecimal roomAmount = calculateRoomAmount(room, checkIn, nights);
-		BigDecimal extras = calculateExtrasAmount(nights, totalGuests, breakfast, parking, transfer);
-		BigDecimal discount = calculateDiscountAmount(roomAmount.add(extras), roomAmount, vip, promoCode, nights);
-		return calculateTotalAmount(roomAmount, extras, discount);
+		return calculatePrice(room, stay, request.isVip()).totalAmount();
 	}
 
-	public Reservation createReservation(Long guestId, Long roomId, LocalDate checkIn, LocalDate checkOut, int adults,
-			int children, boolean breakfast, boolean parking, boolean airportTransfer, String specialRequests,
-			String source, String promoCode, BigDecimal deposit, String paymentMethod, String actor,
-			boolean sendConfirmation) {
-		validateNewReservationInputs(guestId, roomId, checkIn, checkOut, adults, children, specialRequests, source);
-		Guest guest = getGuest(guestId);
-		int totalGuests = adults + children;
-		Room room = findAvailableRoom(roomId, checkIn, checkOut, totalGuests, null);
+	public Reservation createReservation(ReservationRequest request) {
+		validateNewReservationInputs(request);
+		Guest guest = getGuest(request.getGuestId());
+		StayDetails stay = request.toStayDetails();
+		Room room = findAvailableRoom(request.getRoomId(), stay, null);
+		PriceBreakdown price = calculatePrice(room, stay, guest.isVip());
 
-		long nights = calculateNights(checkIn, checkOut);
-		BigDecimal roomAmount = calculateRoomAmount(room, checkIn, nights);
-		BigDecimal extras = calculateExtrasAmount(nights, totalGuests, breakfast, parking, airportTransfer);
-		BigDecimal discount = calculateDiscountAmount(roomAmount.add(extras), roomAmount, guest.isVip(), promoCode, nights);
-		BigDecimal total = calculateTotalAmount(roomAmount, extras, discount);
-
-		LocalDateTime now = LocalDateTime.now();
-		Reservation reservation = buildNewReservation(guest, room, checkIn, checkOut, adults, children,
-				breakfast, parking, airportTransfer, specialRequests, source, roomAmount, extras, discount, total,
-				deposit, now);
-		reservation = reservations.save(reservation);
-
-		if (hasPositiveDeposit(deposit)) {
-			recordPaymentInternal(reservation, deposit, paymentMethod, "DEPOSIT-" + reservation.getCode(), actor);
-		}
-		recordEvent("RESERVATION", reservation.getId(), "CREATED", actor,
-				"room=" + room.getNumber() + ", total=" + total);
-		if (sendConfirmation) {
+		Reservation reservation = reservations.save(buildNewReservation(request, guest, room, price));
+		recordDepositIfPresent(reservation, request);
+		recordEvent("RESERVATION", reservation.getId(), "CREATED", request.getActor(),
+				"room=" + room.getNumber() + ", total=" + price.totalAmount());
+		if (request.isSendConfirmation()) {
 			sendNotification(guest.getEmail(), "Reservation " + reservation.getCode(),
-					"Stay " + checkIn + " to " + checkOut + ", total EUR " + total);
+					"Stay " + request.getCheckIn() + " to " + request.getCheckOut() + ", total EUR "
+							+ price.totalAmount());
 		}
 		return reservation;
 	}
 
-	public Reservation updateReservation(Long id, Long roomId, LocalDate checkIn, LocalDate checkOut, int adults,
-			int children, boolean breakfast, boolean parking, boolean airportTransfer, String specialRequests,
-			String source, String promoCode, String actor, boolean notifyGuest) {
+	public Reservation updateReservation(Long id, UpdateReservationRequest request) {
+		if (request == null) {
+			throw new IllegalArgumentException("Update request is required");
+		}
 		Reservation reservation = getReservation(id);
-		validateUpdatedReservationInputs(roomId, checkIn, checkOut, adults, children, specialRequests, source);
+		validateUpdatedReservationInputs(request);
 		ensureEditableReservation(reservation);
 
-		int totalGuests = adults + children;
-		Room room = findAvailableRoom(roomId, checkIn, checkOut, totalGuests, id);
+		StayDetails stay = request.toStayDetails();
+		Room room = findAvailableRoom(request.getRoomId(), stay, id);
+		PriceBreakdown price = calculatePrice(room, stay, reservation.getGuest().isVip());
 
-		long nights = calculateNights(checkIn, checkOut);
-		BigDecimal roomAmount = calculateRoomAmount(room, checkIn, nights);
-		BigDecimal extras = calculateExtrasAmount(nights, totalGuests, breakfast, parking, airportTransfer);
-		BigDecimal discount = calculateDiscountAmount(roomAmount.add(extras), roomAmount,
-				reservation.getGuest().isVip(), promoCode, nights);
-		BigDecimal total = calculateTotalAmount(roomAmount, extras, discount);
-
-		String changes = formatUpdateSummary(reservation, room, checkIn, checkOut, total);
-		applyReservationFields(reservation, room, checkIn, checkOut, adults, children, breakfast, parking,
-				airportTransfer, specialRequests, source, roomAmount, extras, discount, total, LocalDateTime.now());
+		String changes = formatUpdateSummary(reservation, room, request, price);
+		applyReservationFields(reservation, request, room, price);
 		reservations.save(reservation);
 
-		recordEvent("RESERVATION", id, "UPDATED", actor, changes);
-		if (notifyGuest) {
+		recordEvent("RESERVATION", id, "UPDATED", request.getActor(), changes);
+		if (request.isNotifyGuest()) {
 			sendNotification(reservation.getGuest().getEmail(), "Reservation updated", changes);
 		}
 		return reservation;
 	}
 
-	public Reservation cancelReservation(Long id, String reason, boolean waiveFee, boolean refund, String actor,
-			boolean notifyGuest) {
+	public Reservation cancelReservation(Long id, CancellationRequest request) {
+		if (request == null) {
+			throw new IllegalArgumentException("Cancellation request is required");
+		}
 		Reservation reservation = getReservation(id);
-		validateCancellation(reservation, reason);
+		validateCancellation(reservation, request.getReason());
 
-		BigDecimal fee = calculateCancellationFee(reservation, waiveFee);
+		BigDecimal fee = calculateCancellationFee(reservation, request.isWaiveFee());
 		BigDecimal refundAmount = reservation.getPaidAmount().subtract(fee).max(BigDecimal.ZERO);
-		applyCancellationRefund(reservation, refundAmount, refund);
+		applyCancellationRefund(reservation, refundAmount, request.isRefund());
 
 		reservation.setStatus(ReservationStatus.CANCELLED);
 		reservation.setUpdatedAt(LocalDateTime.now());
 		reservations.save(reservation);
 
-		recordEvent("RESERVATION", id, "CANCELLED", actor,
-				"reason=" + reason.trim() + ", fee=" + fee + ", refund=" + refundAmount);
-		if (notifyGuest) {
+		recordEvent("RESERVATION", id, "CANCELLED", request.getActor(),
+				"reason=" + request.getReason().trim() + ", fee=" + fee + ", refund=" + refundAmount);
+		if (request.isNotifyGuest()) {
 			sendNotification(reservation.getGuest().getEmail(), "Reservation cancelled",
 					"Cancellation fee EUR " + fee + ", refund EUR " + refundAmount);
 		}
 		return reservation;
 	}
 
-	public Reservation checkIn(Long id, int actualAdults, int actualChildren, String documentNumber,
-			boolean roomInspected, String notes, String actor, boolean sendWelcome) {
+	public Reservation checkIn(Long id, CheckInRequest request) {
+		if (request == null) {
+			throw new IllegalArgumentException("Check-in request is required");
+		}
 		Reservation reservation = getReservation(id);
-		validateCheckIn(reservation, actualAdults, actualChildren, documentNumber, roomInspected);
+		validateCheckIn(reservation, request);
 
-		applyCheckInState(reservation, actualAdults, actualChildren, documentNumber.trim());
+		applyCheckInState(reservation, request);
 		reservations.save(reservation);
 		guests.save(reservation.getGuest());
 		rooms.save(reservation.getRoom());
 
-		recordEvent("RESERVATION", id, "CHECKED_IN", actor,
-				"guests=" + (actualAdults + actualChildren) + ", notes=" + clean(notes));
-		if (sendWelcome) {
+		recordEvent("RESERVATION", id, "CHECKED_IN", request.getActor(),
+				"guests=" + request.totalActualGuests() + ", notes=" + clean(request.getNotes()));
+		if (request.isSendWelcome()) {
 			sendNotification(reservation.getGuest().getEmail(), "Welcome",
 					"Welcome to our hotel. Room " + reservation.getRoom().getNumber());
 		}
 		return reservation;
 	}
 
-	public Reservation checkOut(Long id, BigDecimal minibar, BigDecimal damages, BigDecimal lateFee,
-			String paymentMethod, String paymentReference, String actor, boolean emailInvoice) {
+	public Reservation checkOut(Long id, CheckOutRequest request) {
+		if (request == null) {
+			throw new IllegalArgumentException("Check-out request is required");
+		}
 		Reservation reservation = getReservation(id);
-		validateCheckOut(reservation, minibar, damages, lateFee);
+		validateCheckOut(reservation, request);
 
-		BigDecimal extraCharges = minibar.add(damages).add(lateFee);
+		BigDecimal extraCharges = request.getMinibar().add(request.getDamages()).add(request.getLateFee());
 		reservation.setTotalAmount(reservation.getTotalAmount().add(extraCharges));
-		settleRemainingBalance(reservation, paymentMethod, paymentReference, actor);
+		settleRemainingBalance(reservation, request);
 
 		applyCheckOutState(reservation);
 		reservations.save(reservation);
 		rooms.save(reservation.getRoom());
 		guests.save(reservation.getGuest());
 
-		recordEvent("RESERVATION", id, "CHECKED_OUT", actor,
+		recordEvent("RESERVATION", id, "CHECKED_OUT", request.getActor(),
 				"extra charges=" + extraCharges + ", total=" + reservation.getTotalAmount());
-		if (emailInvoice) {
+		if (request.isEmailInvoice()) {
 			sendNotification(reservation.getGuest().getEmail(), "Invoice " + reservation.getCode(),
 					"Total EUR " + reservation.getTotalAmount() + ", paid EUR " + reservation.getPaidAmount());
 		}
 		return reservation;
 	}
 
-	public Payment recordPayment(Long id, BigDecimal amount, String method, String reference, String actor,
-			boolean sendReceipt) {
+	public Payment recordPayment(Long id, PaymentRequest request) {
+		if (request == null) {
+			throw new IllegalArgumentException("Payment request is required");
+		}
 		Reservation reservation = getReservation(id);
-		Payment payment = recordPaymentInternal(reservation, amount, method, reference, actor);
-		if (sendReceipt) {
+		Payment payment = recordPaymentInternal(reservation, request.toTransaction());
+		if (request.isSendReceipt()) {
 			sendNotification(reservation.getGuest().getEmail(), "Payment receipt",
-					"Received EUR " + amount + " for " + reservation.getCode());
+					"Received EUR " + request.getAmount() + " for " + reservation.getCode());
 		}
 		return payment;
 	}
 
-	public Guest createGuest(String firstName, String lastName, String email, String phone, String country,
-			String documentNumber, boolean vip, String actor, boolean sendWelcome) {
-		validateGuestDetails(firstName, lastName, email, phone, country, null);
+	public Guest createGuest(GuestRequest request) {
+		validateGuestDetails(request, null);
 		Guest guest = new Guest();
-		applyGuestProfile(guest, firstName, lastName, email, phone, country, documentNumber, vip);
+		applyGuestProfile(guest, request);
 		guest = guests.save(guest);
 
-		recordEvent("GUEST", guest.getId(), "CREATED", actor, "email=" + guest.getEmail() + ", vip=" + vip);
-		if (sendWelcome) {
+		recordEvent("GUEST", guest.getId(), "CREATED", request.getActor(),
+				"email=" + guest.getEmail() + ", vip=" + request.isVip());
+		if (request.isSendWelcome()) {
 			sendNotification(guest.getEmail(), "Welcome", "Welcome " + guest.getFirstName());
 		}
 		return guest;
 	}
 
-	public Guest updateGuest(Long id, String firstName, String lastName, String email, String phone, String country,
-			String documentNumber, boolean vip, String actor, boolean sendNotice) {
+	public Guest updateGuest(Long id, GuestRequest request) {
 		Guest guest = getGuest(id);
-		validateGuestDetails(firstName, lastName, email, phone, country, id);
-		String changes = guest.getEmail() + "->" + email;
-		applyGuestProfile(guest, firstName, lastName, email, phone, country, documentNumber, vip);
+		validateGuestDetails(request, id);
+		String changes = guest.getEmail() + "->" + request.getEmail();
+		applyGuestProfile(guest, request);
 		guests.save(guest);
 
-		recordEvent("GUEST", id, "UPDATED", actor, changes);
-		if (sendNotice) {
+		recordEvent("GUEST", id, "UPDATED", request.getActor(), changes);
+		if (request.isSendNotice()) {
 			sendNotification(guest.getEmail(), "Profile updated", "Your guest profile was updated");
 		}
 		return guest;
 	}
 
-	public String managementReport(LocalDate from, LocalDate to, boolean includeCancelled, boolean details,
-			String format) {
-		if (from == null || to == null || to.isBefore(from)) {
+	public String managementReport(ReportRequest request) {
+		if (request == null || request.getFrom() == null || request.getTo() == null
+				|| request.getTo().isBefore(request.getFrom())) {
 			throw new IllegalArgumentException("Invalid report dates");
 		}
-		List<Reservation> reportReservations = filterReservationsForReport(from, to, includeCancelled);
-		String reportContent = "CSV".equalsIgnoreCase(format)
+		List<Reservation> reportReservations = filterReservationsForReport(request);
+		String reportContent = "CSV".equalsIgnoreCase(request.getFormat())
 				? formatCsvReport(reportReservations)
-				: formatTextReport(from, to, reportReservations, details);
+				: formatTextReport(request, reportReservations);
 
 		recordEvent("REPORT", null, "GENERATED", "manager",
-				"period=" + from + "/" + to + ", rows=" + reportReservations.size());
+				"period=" + request.getFrom() + "/" + request.getTo() + ", rows=" + reportReservations.size());
 		return reportContent;
 	}
 
-	public void markRoomClean(Long id, boolean inspected, String employee) {
+	public void markRoomClean(Long id, RoomCleaningRequest request) {
 		Room room = getRoom(id);
-		if (!inspected) {
+		if (request == null || !request.isInspected()) {
 			throw new IllegalArgumentException("Room inspection is required");
 		}
 		room.setClean(true);
 		rooms.save(room);
-		recordEvent("ROOM", id, "CLEANED", employee, "room=" + room.getNumber());
+		recordEvent("ROOM", id, "CLEANED", request.getEmployee(), "room=" + room.getNumber());
 	}
 
 	public Reservation getReservation(Long id) {
@@ -340,6 +331,14 @@ public class HotelManager {
 		return rooms.findById(id).orElseThrow(() -> new IllegalArgumentException("Room not found"));
 	}
 
+	private boolean matchesSearchCriteria(Reservation reservation, ReservationSearchCriteria criteria) {
+		return matchesSearchQuery(reservation, criteria.getQuery())
+				&& matchesStatus(reservation, criteria.getStatus())
+				&& matchesDateWindow(reservation, criteria.getFrom(), criteria.getTo())
+				&& matchesSource(reservation, criteria.getSource())
+				&& (!criteria.isUnpaidOnly() || isUnpaidActive(reservation));
+	}
+
 	private boolean matchesSearchQuery(Reservation reservation, String query) {
 		if (query == null || query.isBlank()) {
 			return true;
@@ -358,6 +357,12 @@ public class HotelManager {
 		return reservation.getStatus() == ReservationStatus.valueOf(status);
 	}
 
+	private boolean matchesDateWindow(Reservation reservation, LocalDate from, LocalDate to) {
+		boolean matchesFrom = from == null || !reservation.getCheckOutDate().isBefore(from);
+		boolean matchesTo = to == null || !reservation.getCheckInDate().isAfter(to);
+		return matchesFrom && matchesTo;
+	}
+
 	private boolean matchesSource(Reservation reservation, String source) {
 		if (source == null || source.isBlank() || source.equals(FILTER_ALL)) {
 			return true;
@@ -370,23 +375,42 @@ public class HotelManager {
 				&& reservation.getStatus() != ReservationStatus.CANCELLED;
 	}
 
-	private void validateQuoteInputs(Long roomId, LocalDate checkIn, LocalDate checkOut) {
-		if (roomId == null) {
+	private void validateQuoteInputs(QuoteRequest request) {
+		if (request == null || request.getRoomId() == null) {
 			throw new IllegalArgumentException("Room is required");
 		}
-		if (checkIn == null || checkOut == null || !checkOut.isAfter(checkIn)) {
+		if (request.getCheckIn() == null || request.getCheckOut() == null
+				|| !request.getCheckOut().isAfter(request.getCheckIn())) {
 			throw new IllegalArgumentException("Check-out must be after check-in");
 		}
+	}
+
+	private PriceBreakdown calculatePrice(Room room, StayDetails stay, boolean vip) {
+		BigDecimal roomAmount = calculateRoomAmount(room.getBasePrice(), stay);
+		BigDecimal extrasAmount = calculateExtrasAmount(stay);
+		BigDecimal subtotal = roomAmount.add(extrasAmount);
+		BigDecimal discountAmount = calculateVipDiscount(subtotal, vip)
+				.add(calculatePromoDiscount(roomAmount, stay.promoCode()))
+				.add(calculateLongStayDiscount(roomAmount, stay.nights()));
+		BigDecimal totalAmount = roundCurrency(subtotal.subtract(discountAmount));
+
+		return new PriceBreakdown(
+				roundCurrency(roomAmount),
+				roundCurrency(extrasAmount),
+				roundCurrency(discountAmount),
+				totalAmount
+		);
 	}
 
 	private long calculateNights(LocalDate checkIn, LocalDate checkOut) {
 		return Duration.between(checkIn.atStartOfDay(), checkOut.atStartOfDay()).toDays();
 	}
 
-	private BigDecimal calculateRoomAmount(Room room, LocalDate checkIn, long nights) {
+	private BigDecimal calculateRoomAmount(BigDecimal basePrice, StayDetails stay) {
 		BigDecimal roomAmount = BigDecimal.ZERO;
+		long nights = stay.nights();
 		for (long night = 0; night < nights; night++) {
-			roomAmount = roomAmount.add(calculateDailyRate(room.getBasePrice(), checkIn.plusDays(night)));
+			roomAmount = roomAmount.add(calculateDailyRate(basePrice, stay.checkIn().plusDays(night)));
 		}
 		return roomAmount;
 	}
@@ -418,62 +442,66 @@ public class HotelManager {
 		return dayOfWeek == DayOfWeek.FRIDAY || dayOfWeek == DayOfWeek.SATURDAY;
 	}
 
-	private BigDecimal calculateExtrasAmount(long nights, int totalGuests, boolean breakfast, boolean parking,
-			boolean transfer) {
+	private BigDecimal calculateExtrasAmount(StayDetails stay) {
+		long nights = stay.nights();
 		BigDecimal extras = BigDecimal.ZERO;
-		if (breakfast) {
-			extras = extras.add(BigDecimal.valueOf(BREAKFAST_DAILY_RATE * totalGuests * nights));
+		if (stay.breakfast()) {
+			BigDecimal guestNights = BigDecimal.valueOf(stay.totalGuests() * nights);
+			extras = extras.add(BREAKFAST_DAILY_RATE.multiply(guestNights));
 		}
-		if (parking) {
-			extras = extras.add(BigDecimal.valueOf(PARKING_DAILY_RATE * nights));
+		if (stay.parking()) {
+			extras = extras.add(PARKING_DAILY_RATE.multiply(BigDecimal.valueOf(nights)));
 		}
-		if (transfer) {
+		if (stay.airportTransfer()) {
 			extras = extras.add(AIRPORT_TRANSFER_FEE);
 		}
 		return extras;
 	}
 
-	private BigDecimal calculateDiscountAmount(BigDecimal subtotal, BigDecimal roomAmount, boolean vip,
-			String promoCode, long nights) {
-		BigDecimal discount = BigDecimal.ZERO;
-		if (vip) {
-			discount = discount.add(subtotal.multiply(VIP_DISCOUNT_RATE));
-		}
-		if (SUMMER_PROMO_CODE.equalsIgnoreCase(promoCode)) {
-			discount = discount.add(roomAmount.multiply(PROMO_DISCOUNT_RATE));
-		}
-		if (nights >= LONG_STAY_MIN_NIGHTS) {
-			discount = discount.add(roomAmount.multiply(LONG_STAY_DISCOUNT_RATE));
-		}
-		return discount;
+	private BigDecimal calculateVipDiscount(BigDecimal subtotal, boolean vip) {
+		return vip ? subtotal.multiply(VIP_DISCOUNT_RATE) : BigDecimal.ZERO;
 	}
 
-	private BigDecimal calculateTotalAmount(BigDecimal roomAmount, BigDecimal extras, BigDecimal discount) {
-		return roomAmount.add(extras).subtract(discount).setScale(2, RoundingMode.HALF_UP);
+	private BigDecimal calculatePromoDiscount(BigDecimal roomAmount, String promoCode) {
+		return SUMMER_PROMO_CODE.equalsIgnoreCase(promoCode)
+				? roomAmount.multiply(PROMO_DISCOUNT_RATE)
+				: BigDecimal.ZERO;
 	}
 
-	private void validateNewReservationInputs(Long guestId, Long roomId, LocalDate checkIn, LocalDate checkOut,
-			int adults, int children, String specialRequests, String source) {
+	private BigDecimal calculateLongStayDiscount(BigDecimal roomAmount, long nights) {
+		return nights >= LONG_STAY_MIN_NIGHTS
+				? roomAmount.multiply(LONG_STAY_DISCOUNT_RATE)
+				: BigDecimal.ZERO;
+	}
+
+	private BigDecimal roundCurrency(BigDecimal amount) {
+		return amount.setScale(CURRENCY_SCALE, RoundingMode.HALF_UP);
+	}
+
+	private void validateNewReservationInputs(ReservationRequest request) {
+		if (request == null) {
+			throw new IllegalArgumentException("Reservation request is required");
+		}
 		List<String> errors = new ArrayList<>();
-		if (guestId == null) {
+		if (request.getGuestId() == null) {
 			errors.add("Guest is required");
 		}
-		collectBookingValidationErrors(roomId, checkIn, checkOut, adults, children, specialRequests, source, errors);
+		collectBookingValidationErrors(request, errors);
 		throwIfErrorsPresent(errors);
 	}
 
-	private void validateUpdatedReservationInputs(Long roomId, LocalDate checkIn, LocalDate checkOut, int adults,
-			int children, String specialRequests, String source) {
+	private void validateUpdatedReservationInputs(UpdateReservationRequest request) {
 		List<String> errors = new ArrayList<>();
-		collectBookingValidationErrors(roomId, checkIn, checkOut, adults, children, specialRequests, source, errors);
+		collectBookingValidationErrors(request, errors);
 		throwIfErrorsPresent(errors);
 	}
 
-	private void collectBookingValidationErrors(Long roomId, LocalDate checkIn, LocalDate checkOut, int adults,
-			int children, String specialRequests, String source, List<String> errors) {
-		if (roomId == null) {
+	private void collectBookingValidationErrors(BookingRequest request, List<String> errors) {
+		if (request.getRoomId() == null) {
 			errors.add("Room is required");
 		}
+		LocalDate checkIn = request.getCheckIn();
+		LocalDate checkOut = request.getCheckOut();
 		if (checkIn == null) {
 			errors.add("Check-in date is required");
 		}
@@ -486,16 +514,17 @@ public class HotelManager {
 		if (checkIn != null && checkIn.isBefore(LocalDate.now())) {
 			errors.add("Check-in cannot be in the past");
 		}
-		if (adults < 1) {
+		if (request.getAdults() < 1) {
 			errors.add("At least one adult is required");
 		}
-		if (children < 0) {
+		if (request.getChildren() < 0) {
 			errors.add("Children cannot be negative");
 		}
-		if (specialRequests != null && specialRequests.length() > MAX_SPECIAL_REQUESTS_LENGTH) {
+		if (request.getSpecialRequests() != null
+				&& request.getSpecialRequests().length() > MAX_SPECIAL_REQUESTS_LENGTH) {
 			errors.add("Special requests must not exceed 1000 characters");
 		}
-		if (source == null || !VALID_SOURCES.contains(source)) {
+		if (request.getSource() == null || !VALID_SOURCES.contains(request.getSource())) {
 			errors.add("A valid source is required");
 		}
 	}
@@ -513,16 +542,15 @@ public class HotelManager {
 		}
 	}
 
-	private Room findAvailableRoom(Long roomId, LocalDate checkIn, LocalDate checkOut, int totalGuests,
-			Long excludedReservationId) {
+	private Room findAvailableRoom(Long roomId, StayDetails stay, Long excludedReservationId) {
 		Room room = getRoom(roomId);
 		if (!room.isActive()) {
 			throw new IllegalStateException("Inactive room cannot be reserved");
 		}
-		if (totalGuests > room.getCapacity()) {
+		if (stay.totalGuests() > room.getCapacity()) {
 			throw new IllegalArgumentException("Guest count exceeds room capacity");
 		}
-		boolean hasConflict = reservations.overlapping(roomId, checkIn, checkOut).stream()
+		boolean hasConflict = reservations.overlapping(roomId, stay.checkIn(), stay.checkOut()).stream()
 				.anyMatch(existing -> excludedReservationId == null
 						|| !Objects.equals(existing.getId(), excludedReservationId));
 		if (hasConflict) {
@@ -531,53 +559,56 @@ public class HotelManager {
 		return room;
 	}
 
-	private Reservation buildNewReservation(Guest guest, Room room, LocalDate checkIn, LocalDate checkOut, int adults,
-			int children, boolean breakfast, boolean parking, boolean airportTransfer, String specialRequests,
-			String source, BigDecimal roomAmount, BigDecimal extras, BigDecimal discount, BigDecimal total,
-			BigDecimal deposit, LocalDateTime now) {
+	private Reservation buildNewReservation(ReservationRequest request, Guest guest, Room room, PriceBreakdown price) {
 		Reservation reservation = new Reservation();
-		reservation.setCode("RSV-" + now.format(CODE_TIMESTAMP_FORMAT) + "-" + (reservations.count() + 1));
+		applyReservationFields(reservation, request, room, price);
+		LocalDateTime createdAt = reservation.getUpdatedAt();
+		reservation.setCode("RSV-" + createdAt.format(CODE_TIMESTAMP_FORMAT) + "-" + (reservations.count() + 1));
 		reservation.setGuest(guest);
-		applyReservationFields(reservation, room, checkIn, checkOut, adults, children, breakfast, parking,
-				airportTransfer, specialRequests, source, roomAmount, extras, discount, total, now);
 		reservation.setPaidAmount(BigDecimal.ZERO);
 		reservation.setPaymentStatus(PaymentStatus.UNPAID);
-		reservation.setStatus(hasPositiveDeposit(deposit) ? ReservationStatus.CONFIRMED : ReservationStatus.PENDING);
-		reservation.setCreatedAt(now);
+		reservation.setStatus(hasPositiveDeposit(request) ? ReservationStatus.CONFIRMED : ReservationStatus.PENDING);
+		reservation.setCreatedAt(createdAt);
 		return reservation;
 	}
 
-	private void applyReservationFields(Reservation reservation, Room room, LocalDate checkIn, LocalDate checkOut,
-			int adults, int children, boolean breakfast, boolean parking, boolean airportTransfer,
-			String specialRequests, String source, BigDecimal roomAmount, BigDecimal extras, BigDecimal discount,
-			BigDecimal total, LocalDateTime updatedAt) {
+	private void applyReservationFields(Reservation reservation, BookingRequest request, Room room,
+			PriceBreakdown price) {
 		reservation.setRoom(room);
-		reservation.setCheckInDate(checkIn);
-		reservation.setCheckOutDate(checkOut);
-		reservation.setAdults(adults);
-		reservation.setChildren(children);
-		reservation.setBreakfast(breakfast);
-		reservation.setParking(parking);
-		reservation.setAirportTransfer(airportTransfer);
-		reservation.setSpecialRequests(clean(specialRequests));
-		reservation.setSource(source);
-		reservation.setRoomAmount(roomAmount.setScale(2, RoundingMode.HALF_UP));
-		reservation.setExtrasAmount(extras);
-		reservation.setDiscountAmount(discount.setScale(2, RoundingMode.HALF_UP));
-		reservation.setTotalAmount(total);
-		reservation.setUpdatedAt(updatedAt);
+		reservation.setCheckInDate(request.getCheckIn());
+		reservation.setCheckOutDate(request.getCheckOut());
+		reservation.setAdults(request.getAdults());
+		reservation.setChildren(request.getChildren());
+		reservation.setBreakfast(request.isBreakfast());
+		reservation.setParking(request.isParking());
+		reservation.setAirportTransfer(request.isAirportTransfer());
+		reservation.setSpecialRequests(clean(request.getSpecialRequests()));
+		reservation.setSource(request.getSource());
+		reservation.setRoomAmount(price.roomAmount());
+		reservation.setExtrasAmount(price.extrasAmount());
+		reservation.setDiscountAmount(price.discountAmount());
+		reservation.setTotalAmount(price.totalAmount());
+		reservation.setUpdatedAt(LocalDateTime.now());
 	}
 
-	private boolean hasPositiveDeposit(BigDecimal deposit) {
-		return deposit != null && deposit.compareTo(BigDecimal.ZERO) > 0;
+	private boolean hasPositiveDeposit(ReservationRequest request) {
+		return request.getDeposit() != null && request.getDeposit().compareTo(BigDecimal.ZERO) > 0;
 	}
 
-	private String formatUpdateSummary(Reservation reservation, Room newRoom, LocalDate checkIn, LocalDate checkOut,
-			BigDecimal newTotal) {
+	private void recordDepositIfPresent(Reservation reservation, ReservationRequest request) {
+		if (hasPositiveDeposit(request)) {
+			PaymentTransaction deposit = new PaymentTransaction(request.getDeposit(), request.getPaymentMethod(),
+					"DEPOSIT-" + reservation.getCode(), request.getActor());
+			recordPaymentInternal(reservation, deposit);
+		}
+	}
+
+	private String formatUpdateSummary(Reservation reservation, Room newRoom, UpdateReservationRequest request,
+			PriceBreakdown newPrice) {
 		return "room=" + reservation.getRoom().getNumber() + "->" + newRoom.getNumber()
 				+ ", dates=" + reservation.getCheckInDate() + "/" + reservation.getCheckOutDate()
-				+ "->" + checkIn + "/" + checkOut
-				+ ", total=" + reservation.getTotalAmount() + "->" + newTotal;
+				+ "->" + request.getCheckIn() + "/" + request.getCheckOut()
+				+ ", total=" + reservation.getTotalAmount() + "->" + newPrice.totalAmount();
 	}
 
 	private void validateCancellation(Reservation reservation, String reason) {
@@ -606,7 +637,8 @@ public class HotelManager {
 		}
 		if (daysUntilArrival < ONE_NIGHT_FEE_DAYS_THRESHOLD) {
 			long stayNights = Math.max(1, calculateNights(reservation.getCheckInDate(), reservation.getCheckOutDate()));
-			return reservation.getRoomAmount().divide(BigDecimal.valueOf(stayNights), 2, RoundingMode.HALF_UP);
+			return reservation.getRoomAmount().divide(BigDecimal.valueOf(stayNights), CURRENCY_SCALE,
+					RoundingMode.HALF_UP);
 		}
 		return BigDecimal.ZERO;
 	}
@@ -620,42 +652,42 @@ public class HotelManager {
 		}
 	}
 
-	private void validateCheckIn(Reservation reservation, int actualAdults, int actualChildren, String documentNumber,
-			boolean roomInspected) {
+	private void validateCheckIn(Reservation reservation, CheckInRequest request) {
 		if (reservation.getStatus() != ReservationStatus.CONFIRMED) {
 			throw new IllegalStateException("Only confirmed reservations can check in");
 		}
 		if (!LocalDate.now().equals(reservation.getCheckInDate())) {
 			throw new IllegalStateException("Check-in is allowed only on arrival date");
 		}
-		if (actualAdults < 1 || actualAdults + actualChildren > reservation.getRoom().getCapacity()) {
+		if (request.getActualAdults() < 1 || request.totalActualGuests() > reservation.getRoom().getCapacity()) {
 			throw new IllegalArgumentException("Invalid guest count");
 		}
-		if (documentNumber == null || documentNumber.trim().length() < MIN_DOCUMENT_LENGTH) {
+		if (request.getDocumentNumber() == null || request.getDocumentNumber().trim().length() < MIN_DOCUMENT_LENGTH) {
 			throw new IllegalArgumentException("Identity document is required");
 		}
-		if (!roomInspected || !reservation.getRoom().isClean()) {
+		if (!request.isRoomInspected() || !reservation.getRoom().isClean()) {
 			throw new IllegalStateException("Room must be inspected and clean");
 		}
 	}
 
-	private void applyCheckInState(Reservation reservation, int actualAdults, int actualChildren,
-			String trimmedDocument) {
+	private void applyCheckInState(Reservation reservation, CheckInRequest request) {
 		LocalDateTime now = LocalDateTime.now();
-		reservation.setAdults(actualAdults);
-		reservation.setChildren(actualChildren);
-		reservation.getGuest().setDocumentNumber(trimmedDocument);
+		reservation.setAdults(request.getActualAdults());
+		reservation.setChildren(request.getActualChildren());
+		reservation.getGuest().setDocumentNumber(request.getDocumentNumber().trim());
 		reservation.setStatus(ReservationStatus.CHECKED_IN);
 		reservation.setActualCheckIn(now);
 		reservation.setUpdatedAt(now);
 		reservation.getRoom().setClean(false);
 	}
 
-	private void validateCheckOut(Reservation reservation, BigDecimal minibar, BigDecimal damages, BigDecimal lateFee) {
+	private void validateCheckOut(Reservation reservation, CheckOutRequest request) {
 		if (reservation.getStatus() != ReservationStatus.CHECKED_IN) {
 			throw new IllegalStateException("Only checked-in reservations can check out");
 		}
-		if (isNegativeOrNull(minibar) || isNegativeOrNull(damages) || isNegativeOrNull(lateFee)) {
+		if (isNegativeOrNull(request.getMinibar())
+				|| isNegativeOrNull(request.getDamages())
+				|| isNegativeOrNull(request.getLateFee())) {
 			throw new IllegalArgumentException("Charges cannot be negative");
 		}
 	}
@@ -664,11 +696,12 @@ public class HotelManager {
 		return amount == null || amount.signum() < 0;
 	}
 
-	private void settleRemainingBalance(Reservation reservation, String paymentMethod, String paymentReference,
-			String actor) {
+	private void settleRemainingBalance(Reservation reservation, CheckOutRequest request) {
 		BigDecimal balance = reservation.getTotalAmount().subtract(reservation.getPaidAmount());
 		if (balance.signum() > 0) {
-			recordPaymentInternal(reservation, balance, paymentMethod, paymentReference, actor);
+			PaymentTransaction settlement = new PaymentTransaction(balance, request.getPaymentMethod(),
+					request.getPaymentReference(), request.getActor());
+			recordPaymentInternal(reservation, settlement);
 		}
 	}
 
@@ -681,15 +714,15 @@ public class HotelManager {
 
 		Guest guest = reservation.getGuest();
 		guest.setStays(guest.getStays() + 1);
-		guest.setLoyaltyPoints(guest.getLoyaltyPoints() + reservation.getTotalAmount().intValue() / LOYALTY_POINTS_DIVISOR);
+		guest.setLoyaltyPoints(
+				guest.getLoyaltyPoints() + reservation.getTotalAmount().intValue() / LOYALTY_POINTS_DIVISOR);
 	}
 
-	private Payment recordPaymentInternal(Reservation reservation, BigDecimal amount, String method, String reference,
-			String actor) {
-		validatePaymentInputs(amount, method, reference);
-		Payment payment = payments.save(
-				new Payment(reservation, amount, method, reference.trim(), LocalDateTime.now(), false));
-		reservation.setPaidAmount(reservation.getPaidAmount().add(amount));
+	private Payment recordPaymentInternal(Reservation reservation, PaymentTransaction transaction) {
+		validatePaymentInputs(transaction);
+		Payment payment = payments.save(new Payment(reservation, transaction.amount(), transaction.method(),
+				transaction.reference().trim(), LocalDateTime.now(), false));
+		reservation.setPaidAmount(reservation.getPaidAmount().add(transaction.amount()));
 		reservation.setPaymentStatus(reservation.getPaidAmount().compareTo(reservation.getTotalAmount()) >= 0
 				? PaymentStatus.PAID
 				: PaymentStatus.PARTIALLY_PAID);
@@ -697,42 +730,44 @@ public class HotelManager {
 			reservation.setStatus(ReservationStatus.CONFIRMED);
 		}
 		reservations.save(reservation);
-		recordEvent("PAYMENT", payment.getId(), "RECEIVED", actor,
-				"reservation=" + reservation.getCode() + ", amount=" + amount);
+		recordEvent("PAYMENT", payment.getId(), "RECEIVED", transaction.actor(),
+				"reservation=" + reservation.getCode() + ", amount=" + transaction.amount());
 		return payment;
 	}
 
-	private void validatePaymentInputs(BigDecimal amount, String method, String reference) {
-		if (amount == null || amount.signum() <= 0) {
+	private void validatePaymentInputs(PaymentTransaction transaction) {
+		if (transaction.amount() == null || transaction.amount().signum() <= 0) {
 			throw new IllegalArgumentException("Payment amount must be positive");
 		}
-		if (method == null || !VALID_PAYMENT_METHODS.contains(method)) {
+		if (transaction.method() == null || !VALID_PAYMENT_METHODS.contains(transaction.method())) {
 			throw new IllegalArgumentException("Invalid payment method");
 		}
-		if (reference == null || reference.isBlank()) {
+		if (transaction.reference() == null || transaction.reference().isBlank()) {
 			throw new IllegalArgumentException("Payment reference is required");
 		}
 	}
 
-	private void validateGuestDetails(String firstName, String lastName, String email, String phone, String country,
-			Long currentGuestId) {
+	private void validateGuestDetails(GuestRequest request, Long currentGuestId) {
+		if (request == null) {
+			throw new IllegalArgumentException("Guest request is required");
+		}
 		List<String> errors = new ArrayList<>();
-		if (firstName == null || firstName.trim().length() < MIN_NAME_LENGTH) {
+		if (request.getFirstName() == null || request.getFirstName().trim().length() < MIN_NAME_LENGTH) {
 			errors.add("First name must contain at least 2 characters");
 		}
-		if (lastName == null || lastName.trim().length() < MIN_NAME_LENGTH) {
+		if (request.getLastName() == null || request.getLastName().trim().length() < MIN_NAME_LENGTH) {
 			errors.add("Last name must contain at least 2 characters");
 		}
-		if (email == null || !email.matches(EMAIL_REGEX)) {
+		if (request.getEmail() == null || !request.getEmail().matches(EMAIL_REGEX)) {
 			errors.add("Valid email is required");
 		}
-		if (isEmailAlreadyRegistered(email, currentGuestId)) {
+		if (isEmailAlreadyRegistered(request.getEmail(), currentGuestId)) {
 			errors.add("Email already registered");
 		}
-		if (phone != null && !phone.isBlank() && !phone.matches(PHONE_REGEX)) {
+		if (request.getPhone() != null && !request.getPhone().isBlank() && !request.getPhone().matches(PHONE_REGEX)) {
 			errors.add("Invalid phone");
 		}
-		if (country == null || country.isBlank()) {
+		if (request.getCountry() == null || request.getCountry().isBlank()) {
 			errors.add("Country is required");
 		}
 		throwIfErrorsPresent(errors);
@@ -747,21 +782,21 @@ public class HotelManager {
 				&& (currentGuestId == null || !Objects.equals(existing.get().getId(), currentGuestId));
 	}
 
-	private void applyGuestProfile(Guest guest, String firstName, String lastName, String email, String phone,
-			String country, String documentNumber, boolean vip) {
-		guest.setFirstName(firstName.trim());
-		guest.setLastName(lastName.trim());
-		guest.setEmail(email.trim().toLowerCase());
-		guest.setPhone(clean(phone));
-		guest.setCountry(country.trim());
-		guest.setDocumentNumber(clean(documentNumber));
-		guest.setVip(vip);
+	private void applyGuestProfile(Guest guest, GuestRequest request) {
+		guest.setFirstName(request.getFirstName().trim());
+		guest.setLastName(request.getLastName().trim());
+		guest.setEmail(request.getEmail().trim().toLowerCase());
+		guest.setPhone(clean(request.getPhone()));
+		guest.setCountry(request.getCountry().trim());
+		guest.setDocumentNumber(clean(request.getDocumentNumber()));
+		guest.setVip(request.isVip());
 	}
 
-	private List<Reservation> filterReservationsForReport(LocalDate from, LocalDate to, boolean includeCancelled) {
+	private List<Reservation> filterReservationsForReport(ReportRequest request) {
 		return reservations.findAllByOrderByCheckInDateDesc().stream()
-				.filter(r -> !r.getCheckInDate().isBefore(from) && !r.getCheckInDate().isAfter(to))
-				.filter(r -> includeCancelled || r.getStatus() != ReservationStatus.CANCELLED)
+				.filter(r -> !r.getCheckInDate().isBefore(request.getFrom())
+						&& !r.getCheckInDate().isAfter(request.getTo()))
+				.filter(r -> request.isIncludeCancelled() || r.getStatus() != ReservationStatus.CANCELLED)
 				.toList();
 	}
 
@@ -778,17 +813,17 @@ public class HotelManager {
 		return report.toString();
 	}
 
-	private String formatTextReport(LocalDate from, LocalDate to, List<Reservation> reportReservations,
-			boolean details) {
+	private String formatTextReport(ReportRequest request, List<Reservation> reportReservations) {
 		BigDecimal revenue = calculateActiveRevenue(reportReservations);
 		long nights = calculateTotalNights(reportReservations);
 
 		StringBuilder report = new StringBuilder();
-		report.append("HOTEL MANAGEMENT REPORT\nPeriod: ").append(from).append(" - ").append(to)
+		report.append("HOTEL MANAGEMENT REPORT\nPeriod: ").append(request.getFrom()).append(" - ")
+				.append(request.getTo())
 				.append("\nReservations: ").append(reportReservations.size())
 				.append("\nRoom nights: ").append(nights)
 				.append("\nRevenue: EUR ").append(revenue).append('\n');
-		if (details) {
+		if (request.isDetails()) {
 			for (Reservation reservation : reportReservations) {
 				report.append(reservation.getCode()).append(" | ")
 						.append(reservation.getGuest().getFullName()).append(" | room ")
